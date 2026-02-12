@@ -1,0 +1,17 @@
+# Bedrock AgentCore Configuration
+# This file is used by the AgentCore Starter Toolkit CLI
+agent_name: ai-cost-advisor
+entrypoint: agent.py
+requirements_file: requirements.txt
+region: us-west-2
+deploy_method: direct_code_deploy
+
+# Memory configuration
+memory:
+  short_term: true
+  long_term: false
+
+# Runtime configuration
+runtime:
+  timeout_seconds: 300
+  memory_size_mb: 512

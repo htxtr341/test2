@@ -1,0 +1,513 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  AWS AI App Hands-on - Strands Agent with Bedrock AgentCore, Amplify, and Cognito
+  This template creates all necessary AWS resources for the AI chat application.
+
+# =============================================================================
+# Parameters
+# =============================================================================
+Parameters:
+  ProjectName:
+    Type: String
+    Default: ai-cost-advisor
+    Description: Project name used as prefix for resource names
+
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment
+
+  # Bedrock AgentCore
+  BedrockModelId:
+    Type: String
+    Default: anthropic.claude-sonnet-4-20250514-v1:0
+    Description: Bedrock model ID for the Strands agent
+
+  AgentCoreRuntimeArn:
+    Type: String
+    Default: ""
+    Description: >
+      ARN of the Bedrock AgentCore Runtime (set after agent deployment).
+      Leave empty for initial stack creation.
+
+  # Cognito / IdP Federation
+  IdentityProviderType:
+    Type: String
+    Default: OIDC
+    AllowedValues: [OIDC, SAML]
+    Description: External IdP federation type
+
+  OIDCIssuerURL:
+    Type: String
+    Default: ""
+    Description: OIDC Provider Issuer URL (required if IdentityProviderType is OIDC)
+
+  OIDCClientId:
+    Type: String
+    Default: ""
+    Description: OIDC Client ID (required if IdentityProviderType is OIDC)
+
+  OIDCClientSecret:
+    Type: String
+    Default: ""
+    NoEcho: true
+    Description: OIDC Client Secret (required if IdentityProviderType is OIDC)
+
+  SAMLMetadataURL:
+    Type: String
+    Default: ""
+    Description: SAML Metadata Document URL (required if IdentityProviderType is SAML)
+
+  CallbackURL:
+    Type: String
+    Default: http://localhost:3000
+    Description: OAuth callback URL (update to Amplify URL after deployment)
+
+# =============================================================================
+# Conditions
+# =============================================================================
+Conditions:
+  IsOIDC: !Equals [!Ref IdentityProviderType, "OIDC"]
+  IsSAML: !Equals [!Ref IdentityProviderType, "SAML"]
+  HasAgentCoreRuntime: !Not [!Equals [!Ref AgentCoreRuntimeArn, ""]]
+  HasOIDCIssuer: !Not [!Equals [!Ref OIDCIssuerURL, ""]]
+  HasSAMLMetadata: !Not [!Equals [!Ref SAMLMetadataURL, ""]]
+  CreateOIDCProvider: !And
+    - !Condition IsOIDC
+    - !Condition HasOIDCIssuer
+  CreateSAMLProvider: !And
+    - !Condition IsSAML
+    - !Condition HasSAMLMetadata
+
+# =============================================================================
+# Resources
+# =============================================================================
+Resources:
+  # ---------------------------------------------------------------------------
+  # Cognito User Pool - Authentication
+  # ---------------------------------------------------------------------------
+  CognitoUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub "${ProjectName}-${Environment}-user-pool"
+      AutoVerifiedAttributes:
+        - email
+      UsernameAttributes:
+        - email
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+          RequireUppercase: true
+      Schema:
+        - Name: email
+          AttributeDataType: String
+          Mutable: true
+          Required: true
+        - Name: name
+          AttributeDataType: String
+          Mutable: true
+          Required: false
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+
+  # Cognito User Pool Domain
+  CognitoUserPoolDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      Domain: !Sub "${ProjectName}-${Environment}-${AWS::AccountId}"
+      UserPoolId: !Ref CognitoUserPool
+
+  # OIDC Identity Provider
+  CognitoOIDCProvider:
+    Type: AWS::Cognito::UserPoolIdentityProvider
+    Condition: CreateOIDCProvider
+    Properties:
+      UserPoolId: !Ref CognitoUserPool
+      ProviderName: ExternalOIDC
+      ProviderType: OIDC
+      ProviderDetails:
+        client_id: !Ref OIDCClientId
+        client_secret: !Ref OIDCClientSecret
+        oidc_issuer: !Ref OIDCIssuerURL
+        attributes_request_method: GET
+        authorize_scopes: "openid email profile"
+      AttributeMapping:
+        email: email
+        username: sub
+
+  # SAML Identity Provider
+  CognitoSAMLProvider:
+    Type: AWS::Cognito::UserPoolIdentityProvider
+    Condition: CreateSAMLProvider
+    Properties:
+      UserPoolId: !Ref CognitoUserPool
+      ProviderName: ExternalSAML
+      ProviderType: SAML
+      ProviderDetails:
+        MetadataURL: !Ref SAMLMetadataURL
+      AttributeMapping:
+        email: http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress
+
+  # Cognito App Client
+  CognitoUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    DependsOn:
+      - CognitoUserPool
+    Properties:
+      ClientName: !Sub "${ProjectName}-${Environment}-app-client"
+      UserPoolId: !Ref CognitoUserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      SupportedIdentityProviders:
+        - COGNITO
+      AllowedOAuthFlows:
+        - code
+      AllowedOAuthScopes:
+        - openid
+        - email
+        - profile
+      AllowedOAuthFlowsUserPoolClient: true
+      CallbackURLs:
+        - !Ref CallbackURL
+        - !Sub "${CallbackURL}/api/auth/callback/cognito"
+      LogoutURLs:
+        - !Ref CallbackURL
+      PreventUserExistenceErrors: ENABLED
+
+  # ---------------------------------------------------------------------------
+  # IAM Roles
+  # ---------------------------------------------------------------------------
+
+  # Lambda Execution Role
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-${Environment}-lambda-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: BedrockAgentCoreAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - bedrock-agentcore:InvokeAgentRuntime
+                Resource: "*"
+        - PolicyName: BedrockModelAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                Resource: "*"
+
+  # Bedrock AgentCore Execution Role
+  AgentCoreExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-${Environment}-agentcore-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: bedrock-agentcore.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: BedrockAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                Resource: "*"
+        - PolicyName: CostExplorerAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ce:GetCostAndUsage
+                  - ce:GetCostForecast
+                  - ce:GetDimensionValues
+                  - ce:GetTags
+                  - ce:GetReservationUtilization
+                  - ce:GetSavingsPlansUtilization
+                Resource: "*"
+        - PolicyName: CloudWatchLogsAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: "*"
+        - PolicyName: ECRAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:BatchGetImage
+                  - ecr:GetAuthorizationToken
+                Resource: "*"
+
+  # ---------------------------------------------------------------------------
+  # Lambda Function - API Backend (Proxy to AgentCore)
+  # ---------------------------------------------------------------------------
+  AgentProxyFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${ProjectName}-${Environment}-agent-proxy"
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 300
+      MemorySize: 256
+      Environment:
+        Variables:
+          AGENT_RUNTIME_ARN: !Ref AgentCoreRuntimeArn
+          AWS_REGION_NAME: !Ref "AWS::Region"
+      Code:
+        ZipFile: |
+          import json
+          import boto3
+          import os
+          import uuid
+
+          def handler(event, context):
+              """Lambda handler - proxies requests to Bedrock AgentCore Runtime."""
+              try:
+                  # Parse request body
+                  body = json.loads(event.get("body", "{}"))
+                  user_message = body.get("message", "")
+                  session_id = body.get("sessionId", str(uuid.uuid4()))
+
+                  agent_runtime_arn = os.environ.get("AGENT_RUNTIME_ARN", "")
+
+                  if not agent_runtime_arn:
+                      return {
+                          "statusCode": 500,
+                          "headers": cors_headers(),
+                          "body": json.dumps({
+                              "error": "AGENT_RUNTIME_ARN is not configured"
+                          }),
+                      }
+
+                  # Invoke AgentCore Runtime
+                  client = boto3.client("bedrock-agentcore")
+                  response = client.invoke_agent_runtime(
+                      agentRuntimeArn=agent_runtime_arn,
+                      runtimeSessionId=session_id,
+                      payload=json.dumps({"prompt": user_message}).encode(),
+                  )
+
+                  # Collect streaming response
+                  result_chunks = []
+                  event_stream = response.get("ResponseStream", response.get("responseStream", []))
+                  for evt in event_stream:
+                      if "chunk" in evt:
+                          chunk_data = evt["chunk"].get("bytes", b"")
+                          if isinstance(chunk_data, bytes):
+                              result_chunks.append(chunk_data.decode("utf-8"))
+                          else:
+                              result_chunks.append(str(chunk_data))
+
+                  assistant_message = "".join(result_chunks)
+
+                  return {
+                      "statusCode": 200,
+                      "headers": cors_headers(),
+                      "body": json.dumps({
+                          "message": assistant_message,
+                          "sessionId": session_id,
+                      }),
+                  }
+
+              except Exception as e:
+                  print(f"Error: {str(e)}")
+                  return {
+                      "statusCode": 500,
+                      "headers": cors_headers(),
+                      "body": json.dumps({"error": str(e)}),
+                  }
+
+          def cors_headers():
+              return {
+                  "Content-Type": "application/json",
+                  "Access-Control-Allow-Origin": "*",
+                  "Access-Control-Allow-Headers": "Content-Type,Authorization",
+                  "Access-Control-Allow-Methods": "POST,OPTIONS",
+              }
+
+  # ---------------------------------------------------------------------------
+  # API Gateway - REST API
+  # ---------------------------------------------------------------------------
+  ApiGateway:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub "${ProjectName}-${Environment}-api"
+      ProtocolType: HTTP
+      CorsConfiguration:
+        AllowOrigins:
+          - "*"
+        AllowMethods:
+          - POST
+          - OPTIONS
+        AllowHeaders:
+          - Content-Type
+          - Authorization
+        MaxAge: 300
+
+  # API Gateway Authorizer (Cognito JWT)
+  ApiAuthorizer:
+    Type: AWS::ApiGatewayV2::Authorizer
+    Properties:
+      ApiId: !Ref ApiGateway
+      AuthorizerType: JWT
+      Name: CognitoAuthorizer
+      IdentitySource: "$request.header.Authorization"
+      JwtConfiguration:
+        Audience:
+          - !Ref CognitoUserPoolClient
+        Issuer: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${CognitoUserPool}"
+
+  # Lambda Integration
+  ApiIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref ApiGateway
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt AgentProxyFunction.Arn
+      PayloadFormatVersion: "2.0"
+
+  # Chat Route
+  ChatRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref ApiGateway
+      RouteKey: "POST /chat"
+      AuthorizationType: JWT
+      AuthorizerId: !Ref ApiAuthorizer
+      Target: !Sub "integrations/${ApiIntegration}"
+
+  # API Stage
+  ApiStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref ApiGateway
+      StageName: !Ref Environment
+      AutoDeploy: true
+
+  # Lambda Permission for API Gateway
+  LambdaApiGatewayPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref AgentProxyFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ApiGateway}/*"
+
+  # ---------------------------------------------------------------------------
+  # ECR Repository (for AgentCore container deployment)
+  # ---------------------------------------------------------------------------
+  AgentECRRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub "${ProjectName}-${Environment}-agent"
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {
+            "rules": [
+              {
+                "rulePriority": 1,
+                "description": "Keep only last 5 images",
+                "selection": {
+                  "tagStatus": "any",
+                  "countType": "imageCountMoreThan",
+                  "countNumber": 5
+                },
+                "action": {
+                  "type": "expire"
+                }
+              }
+            ]
+          }
+
+# =============================================================================
+# Outputs
+# =============================================================================
+Outputs:
+  # Cognito
+  UserPoolId:
+    Description: Cognito User Pool ID
+    Value: !Ref CognitoUserPool
+    Export:
+      Name: !Sub "${ProjectName}-${Environment}-UserPoolId"
+
+  UserPoolClientId:
+    Description: Cognito User Pool App Client ID
+    Value: !Ref CognitoUserPoolClient
+    Export:
+      Name: !Sub "${ProjectName}-${Environment}-UserPoolClientId"
+
+  CognitoDomain:
+    Description: Cognito Hosted UI Domain
+    Value: !Sub "https://${ProjectName}-${Environment}-${AWS::AccountId}.auth.${AWS::Region}.amazoncognito.com"
+    Export:
+      Name: !Sub "${ProjectName}-${Environment}-CognitoDomain"
+
+  CognitoIssuerURL:
+    Description: Cognito Issuer URL (for JWT validation)
+    Value: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${CognitoUserPool}"
+
+  # API Gateway
+  ApiEndpoint:
+    Description: API Gateway endpoint URL
+    Value: !Sub "https://${ApiGateway}.execute-api.${AWS::Region}.amazonaws.com/${Environment}"
+    Export:
+      Name: !Sub "${ProjectName}-${Environment}-ApiEndpoint"
+
+  # IAM
+  AgentCoreExecutionRoleArn:
+    Description: IAM Role ARN for Bedrock AgentCore
+    Value: !GetAtt AgentCoreExecutionRole.Arn
+    Export:
+      Name: !Sub "${ProjectName}-${Environment}-AgentCoreRoleArn"
+
+  # ECR
+  ECRRepositoryUri:
+    Description: ECR Repository URI for agent container
+    Value: !GetAtt AgentECRRepository.RepositoryUri
+    Export:
+      Name: !Sub "${ProjectName}-${Environment}-ECRUri"
+
+  # Lambda
+  AgentProxyFunctionArn:
+    Description: Lambda function ARN
+    Value: !GetAtt AgentProxyFunction.Arn
