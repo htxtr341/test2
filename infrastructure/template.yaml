@@ -11,6 +11,8 @@ Parameters:
     Type: String
     Default: ai-cost-advisor
     Description: Project name used as prefix for resource names
+    AllowedPattern: "^[a-z0-9-]+$"
+    ConstraintDescription: Only lowercase alphanumeric characters and hyphens
 
   Environment:
     Type: String
@@ -86,6 +88,7 @@ Conditions:
 Resources:
   # ---------------------------------------------------------------------------
   # Cognito User Pool - Authentication
+  # [Security Fix #7] MFA enabled (OPTIONAL - users can opt-in TOTP)
   # ---------------------------------------------------------------------------
   CognitoUserPool:
     Type: AWS::Cognito::UserPool
@@ -95,13 +98,19 @@ Resources:
         - email
       UsernameAttributes:
         - email
+      MfaConfiguration: OPTIONAL
+      EnabledMfas:
+        - SOFTWARE_TOKEN_MFA
       Policies:
         PasswordPolicy:
-          MinimumLength: 8
+          MinimumLength: 12
           RequireLowercase: true
           RequireNumbers: true
           RequireSymbols: true
           RequireUppercase: true
+          TemporaryPasswordValidityDays: 1
+      UserPoolAddOns:
+        AdvancedSecurityMode: ENFORCED
       Schema:
         - Name: email
           AttributeDataType: String
@@ -181,9 +190,17 @@ Resources:
       LogoutURLs:
         - !Ref CallbackURL
       PreventUserExistenceErrors: ENABLED
+      AccessTokenValidity: 1
+      IdTokenValidity: 1
+      RefreshTokenValidity: 30
+      TokenValidityUnits:
+        AccessToken: hours
+        IdToken: hours
+        RefreshToken: days
 
   # ---------------------------------------------------------------------------
   # IAM Roles
+  # [Security Fix #2] All Resource fields scoped to least-privilege ARNs
   # ---------------------------------------------------------------------------
 
   # Lambda Execution Role
@@ -208,7 +225,13 @@ Resources:
               - Effect: Allow
                 Action:
                   - bedrock-agentcore:InvokeAgentRuntime
-                Resource: "*"
+                Resource:
+                  # Scope to the specific AgentCore runtime if provided,
+                  # otherwise allow the account's runtimes in this region
+                  - !If
+                    - HasAgentCoreRuntime
+                    - !Ref AgentCoreRuntimeArn
+                    - !Sub "arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:agent-runtime/*"
         - PolicyName: BedrockModelAccess
           PolicyDocument:
             Version: "2012-10-17"
@@ -217,7 +240,10 @@ Resources:
                 Action:
                   - bedrock:InvokeModel
                   - bedrock:InvokeModelWithResponseStream
-                Resource: "*"
+                # Scope to the specific model configured for this project
+                Resource:
+                  - !Sub "arn:aws:bedrock:${AWS::Region}::foundation-model/${BedrockModelId}"
+                  - !Sub "arn:aws:bedrock:us-west-2::foundation-model/${BedrockModelId}"
 
   # Bedrock AgentCore Execution Role
   AgentCoreExecutionRole:
@@ -231,6 +257,9 @@ Resources:
             Principal:
               Service: bedrock-agentcore.amazonaws.com
             Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref "AWS::AccountId"
       Policies:
         - PolicyName: BedrockAccess
           PolicyDocument:
@@ -240,7 +269,9 @@ Resources:
                 Action:
                   - bedrock:InvokeModel
                   - bedrock:InvokeModelWithResponseStream
-                Resource: "*"
+                Resource:
+                  - !Sub "arn:aws:bedrock:${AWS::Region}::foundation-model/${BedrockModelId}"
+                  - !Sub "arn:aws:bedrock:us-west-2::foundation-model/${BedrockModelId}"
         - PolicyName: CostExplorerAccess
           PolicyDocument:
             Version: "2012-10-17"
@@ -253,6 +284,8 @@ Resources:
                   - ce:GetTags
                   - ce:GetReservationUtilization
                   - ce:GetSavingsPlansUtilization
+                # Cost Explorer does not support resource-level permissions;
+                # "*" is the only valid value.
                 Resource: "*"
         - PolicyName: CloudWatchLogsAccess
           PolicyDocument:
@@ -263,20 +296,31 @@ Resources:
                   - logs:CreateLogGroup
                   - logs:CreateLogStream
                   - logs:PutLogEvents
-                Resource: "*"
+                Resource:
+                  - !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/agentcore/${ProjectName}-${Environment}*"
         - PolicyName: ECRAccess
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
+              # GetAuthorizationToken does not support resource-level permissions
+              - Effect: Allow
+                Action:
+                  - ecr:GetAuthorizationToken
+                Resource: "*"
+              # Image pull scoped to the project ECR repository only
               - Effect: Allow
                 Action:
                   - ecr:GetDownloadUrlForLayer
                   - ecr:BatchGetImage
-                  - ecr:GetAuthorizationToken
-                Resource: "*"
+                Resource:
+                  - !GetAtt AgentECRRepository.Arn
 
   # ---------------------------------------------------------------------------
   # Lambda Function - API Backend (Proxy to AgentCore)
+  # [Security Fix #1] CORS restricted to ALLOWED_ORIGIN
+  # [Security Fix #3] Error responses return generic message only
+  # [Security Fix #4] Session ID derived from JWT sub claim (server-side)
+  # [Security Fix #5] Input validation (max length, non-empty)
   # ---------------------------------------------------------------------------
   AgentProxyFunction:
     Type: AWS::Lambda::Function
@@ -287,33 +331,81 @@ Resources:
       Role: !GetAtt LambdaExecutionRole.Arn
       Timeout: 300
       MemorySize: 256
+      ReservedConcurrentExecutions: 10
       Environment:
         Variables:
           AGENT_RUNTIME_ARN: !Ref AgentCoreRuntimeArn
-          AWS_REGION_NAME: !Ref "AWS::Region"
+          APP_REGION: !Ref "AWS::Region"
+          ALLOWED_ORIGIN: !Ref CallbackURL
       Code:
         ZipFile: |
           import json
           import boto3
+          import hashlib
           import os
+          import re
           import uuid
+
+          MAX_MESSAGE_LENGTH = 4000
 
           def handler(event, context):
               """Lambda handler - proxies requests to Bedrock AgentCore Runtime."""
+              allowed_origin = os.environ.get("ALLOWED_ORIGIN", "")
               try:
-                  # Parse request body
-                  body = json.loads(event.get("body", "{}"))
+                  # --- [Fix #4] Extract authenticated user identity from JWT ---
+                  request_context = event.get("requestContext", {})
+                  authorizer = request_context.get("authorizer", {})
+                  jwt_claims = authorizer.get("jwt", {}).get("claims", {})
+                  user_sub = jwt_claims.get("sub", "")
+
+                  if not user_sub:
+                      return {
+                          "statusCode": 401,
+                          "headers": cors_headers(allowed_origin),
+                          "body": json.dumps({"error": "Unauthorized"}),
+                      }
+
+                  # --- [Fix #5] Parse and validate request body ---
+                  raw_body = event.get("body", "")
+                  if not raw_body:
+                      return {
+                          "statusCode": 400,
+                          "headers": cors_headers(allowed_origin),
+                          "body": json.dumps({"error": "Request body is required"}),
+                      }
+
+                  body = json.loads(raw_body)
                   user_message = body.get("message", "")
-                  session_id = body.get("sessionId", str(uuid.uuid4()))
+
+                  if not user_message or not user_message.strip():
+                      return {
+                          "statusCode": 400,
+                          "headers": cors_headers(allowed_origin),
+                          "body": json.dumps({"error": "Message must not be empty"}),
+                      }
+
+                  if len(user_message) > MAX_MESSAGE_LENGTH:
+                      return {
+                          "statusCode": 400,
+                          "headers": cors_headers(allowed_origin),
+                          "body": json.dumps({
+                              "error": f"Message exceeds maximum length of {MAX_MESSAGE_LENGTH} characters"
+                          }),
+                      }
+
+                  # --- [Fix #4] Server-side session ID bound to user ---
+                  # Hash the user sub to avoid exposing Cognito sub in AgentCore
+                  user_hash = hashlib.sha256(user_sub.encode()).hexdigest()[:16]
+                  session_id = f"session-{user_hash}-{uuid.uuid4().hex[:8]}"
 
                   agent_runtime_arn = os.environ.get("AGENT_RUNTIME_ARN", "")
-
                   if not agent_runtime_arn:
+                      print("ERROR: AGENT_RUNTIME_ARN is not configured")
                       return {
-                          "statusCode": 500,
-                          "headers": cors_headers(),
+                          "statusCode": 503,
+                          "headers": cors_headers(allowed_origin),
                           "body": json.dumps({
-                              "error": "AGENT_RUNTIME_ARN is not configured"
+                              "error": "Service is not configured. Please contact the administrator."
                           }),
                       }
 
@@ -340,31 +432,44 @@ Resources:
 
                   return {
                       "statusCode": 200,
-                      "headers": cors_headers(),
+                      "headers": cors_headers(allowed_origin),
                       "body": json.dumps({
                           "message": assistant_message,
                           "sessionId": session_id,
                       }),
                   }
 
+              # --- [Fix #3] Generic error message; details logged only ---
+              except json.JSONDecodeError:
+                  return {
+                      "statusCode": 400,
+                      "headers": cors_headers(allowed_origin),
+                      "body": json.dumps({"error": "Invalid JSON in request body"}),
+                  }
               except Exception as e:
-                  print(f"Error: {str(e)}")
+                  # Log full error details to CloudWatch only
+                  print(f"Internal error: {type(e).__name__}: {str(e)}")
                   return {
                       "statusCode": 500,
-                      "headers": cors_headers(),
-                      "body": json.dumps({"error": str(e)}),
+                      "headers": cors_headers(allowed_origin),
+                      "body": json.dumps({
+                          "error": "An internal error occurred. Please try again later."
+                      }),
                   }
 
-          def cors_headers():
+          def cors_headers(allowed_origin):
+              """Return CORS headers restricted to the configured origin."""
               return {
                   "Content-Type": "application/json",
-                  "Access-Control-Allow-Origin": "*",
+                  "Access-Control-Allow-Origin": allowed_origin if allowed_origin else "",
                   "Access-Control-Allow-Headers": "Content-Type,Authorization",
                   "Access-Control-Allow-Methods": "POST,OPTIONS",
               }
 
   # ---------------------------------------------------------------------------
   # API Gateway - REST API
+  # [Security Fix #1] CORS AllowOrigins restricted to CallbackURL
+  # [Security Fix #6] Throttling configured on stage
   # ---------------------------------------------------------------------------
   ApiGateway:
     Type: AWS::ApiGatewayV2::Api
@@ -373,7 +478,7 @@ Resources:
       ProtocolType: HTTP
       CorsConfiguration:
         AllowOrigins:
-          - "*"
+          - !Ref CallbackURL
         AllowMethods:
           - POST
           - OPTIONS
@@ -414,13 +519,16 @@ Resources:
       AuthorizerId: !Ref ApiAuthorizer
       Target: !Sub "integrations/${ApiIntegration}"
 
-  # API Stage
+  # API Stage with throttling
   ApiStage:
     Type: AWS::ApiGatewayV2::Stage
     Properties:
       ApiId: !Ref ApiGateway
       StageName: !Ref Environment
       AutoDeploy: true
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 20
+        ThrottlingRateLimit: 10
 
   # Lambda Permission for API Gateway
   LambdaApiGatewayPermission:
@@ -440,6 +548,7 @@ Resources:
       RepositoryName: !Sub "${ProjectName}-${Environment}-agent"
       ImageScanningConfiguration:
         ScanOnPush: true
+      ImageTagMutability: IMMUTABLE
       LifecyclePolicy:
         LifecyclePolicyText: |
           {

@@ -1,6 +1,7 @@
 "use client";
 
-import ReactMarkdown from "react-markdown";
+import ReactMarkdown, { type Components } from "react-markdown";
+import type { AnchorHTMLAttributes, ImgHTMLAttributes } from "react";
 
 export interface Message {
   id: string;
@@ -12,6 +13,39 @@ export interface Message {
 interface ChatMessageProps {
   message: Message;
 }
+
+/**
+ * Sanitized Markdown components to prevent XSS.
+ * - Links: only allow http/https, open in new tab with noopener noreferrer
+ * - Images: only allow http/https sources
+ * - Scripts/iframes: blocked by ReactMarkdown by default (no rehype-raw)
+ */
+const SAFE_URL_PATTERN = /^https?:\/\//i;
+
+const safeComponents: Components = {
+  a: ({ href, children, ...props }: AnchorHTMLAttributes<HTMLAnchorElement>) => {
+    // Block javascript:, data:, vbscript: and other dangerous URI schemes
+    if (href && !SAFE_URL_PATTERN.test(href)) {
+      return <span>{children}</span>;
+    }
+    return (
+      <a
+        href={href}
+        target="_blank"
+        rel="noopener noreferrer"
+        {...props}
+      >
+        {children}
+      </a>
+    );
+  },
+  img: ({ src, alt, ...props }: ImgHTMLAttributes<HTMLImageElement>) => {
+    if (src && !SAFE_URL_PATTERN.test(src)) {
+      return <span>[image blocked]</span>;
+    }
+    return <img src={src} alt={alt || ""} loading="lazy" {...props} />;
+  },
+};
 
 export default function ChatMessage({ message }: ChatMessageProps) {
   const isUser = message.role === "user";
@@ -39,7 +73,19 @@ export default function ChatMessage({ message }: ChatMessageProps) {
           {isUser ? (
             <p className="m-0 whitespace-pre-wrap">{message.content}</p>
           ) : (
-            <ReactMarkdown>{message.content}</ReactMarkdown>
+            <ReactMarkdown
+              components={safeComponents}
+              allowedElements={[
+                "p", "br", "strong", "em", "del",
+                "h1", "h2", "h3", "h4", "h5", "h6",
+                "ul", "ol", "li",
+                "blockquote", "pre", "code",
+                "table", "thead", "tbody", "tr", "th", "td",
+                "a", "img", "hr",
+              ]}
+            >
+              {message.content}
+            </ReactMarkdown>
           )}
         </div>
 

@@ -59,10 +59,14 @@ export default function ChatWindow() {
       };
       setMessages((prev) => [...prev, assistantMessage]);
     } catch (error) {
+      // api.ts already provides user-safe messages; log raw error for debugging
+      console.error("Chat error:", error);
       const errorMessage: Message = {
         id: `error-${Date.now()}`,
         role: "assistant",
-        content: `エラーが発生しました: ${error instanceof Error ? error.message : "不明なエラー"}`,
+        content: error instanceof Error
+          ? error.message
+          : "エラーが発生しました。しばらく待ってから再度お試しください。",
         timestamp: new Date(),
       };
       setMessages((prev) => [...prev, errorMessage]);
